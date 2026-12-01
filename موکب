@@ -1,0 +1,278 @@
+from flask import Flask, request, redirect, url_for, flash, session
+import sqlite3
+import qrcode
+import io
+import base64
+from datetime import datetime
+
+app = Flask(__name__)
+app.secret_key = "change-this-secret-key"
+DB_NAME = "mokab.db"
+ADMIN_PASSWORD = "1234"
+
+
+def get_db():
+    conn = sqlite3.connect(DB_NAME)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                national_id TEXT UNIQUE NOT NULL,
+                phone TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS attendance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
+
+
+init_db()
+
+
+BASE = """
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>موکب امام رضا (ع)</title>
+<style>
+body{font-family:Tahoma,sans-serif;background:#f3f4f6;margin:0;padding:14px;text-align:center}
+.box{max-width:560px;margin:20px auto;background:white;padding:20px;border-radius:14px;box-shadow:0 3px 12px #0002}
+input,button{width:100%;box-sizing:border-box;padding:13px;margin:7px 0;border-radius:8px;font-size:16px}
+input{border:1px solid #ccc}
+button{border:0;background:#16834a;color:white;font-weight:bold}
+.blue{background:#2673b8}.red{background:#b33}
+a{color:#1769aa}
+table{width:100%;border-collapse:collapse;margin-top:15px;font-size:12px}
+th,td{border:1px solid #ddd;padding:7px}
+th{background:#263746;color:white}
+.notice{padding:10px;background:#e5f5e9;margin:8px 0;border-radius:8px}
+#reader{width:100%;margin-top:12px}
+</style>
+<script src="https://unpkg.com/html5-qrcode"></script>
+</head>
+<body>
+<div class="box">
+{% with messages = get_flashed_messages() %}
+  {% for message in messages %}<div class="notice">{{ message }}</div>{% endfor %}
+{% endwith %}
+{{ content|safe }}
+</div>
+</body>
+</html>
+"""
+
+
+def page(content):
+    from flask import render_template_string
+    return render_template_string(BASE, content=content)
+
+
+@app.route("/")
+def home():
+    return page("""
+    <h2>موکب امام رضا (ع)</h2>
+    <button onclick="location.href='/register'">ثبت‌نام و دریافت QR</button>
+    <button class="blue" onclick="location.href='/scan'">حضور و غیاب با اسکن</button>
+    <button class="blue" onclick="location.href='/admin_login'">پنل مدیریت</button>
+    """)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    qr_img = ""
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        national_id = request.form.get("national_id", "").strip()
+        phone = request.form.get("phone", "").strip()
+
+        if not name or not national_id or not phone:
+            flash("همهٔ فیلدها را تکمیل کنید.")
+        elif not national_id.isdigit() or len(national_id) != 10:
+            flash("کد ملی باید ۱۰ رقم باشد.")
+        else:
+            try:
+                with get_db() as conn:
+                    conn.execute(
+                        "INSERT INTO users(name,national_id,phone) VALUES(?,?,?)",
+                        (name, national_id, phone)
+                    )
+                qr = qrcode.make(national_id)
+                buffer = io.BytesIO()
+                qr.save(buffer, format="PNG")
+                qr_img = base64.b64encode(buffer.getvalue()).decode("ascii")
+                flash("ثبت‌نام انجام شد؛ تصویر QR را ذخیره کنید.")
+            except sqlite3.IntegrityError:
+                flash("این کد ملی قبلاً ثبت شده است.")
+
+    image_html = ""
+    if qr_img:
+        image_html = (
+            '<h3>کد QR شما</h3>'
+            '<img style="width:220px;height:220px" src="data:image/png;base64,'
+            + qr_img + '">'
+        )
+
+    return page("""
+    <h2>ثبت‌نام</h2>
+    <form method="post">
+      <input name="name" placeholder="نام و نام خانوادگی" required>
+      <input name="national_id" placeholder="کد ملی (۱۰ رقم)" inputmode="numeric" required>
+      <input name="phone" placeholder="شماره تماس" inputmode="tel" required>
+      <button type="submit">ثبت‌نام و ساخت QR</button>
+    </form>
+    """ + image_html + """
+    <button class="blue" onclick="location.href='/'">بازگشت</button>
+    """)
+
+
+@app.route("/scan", methods=["GET", "POST"])
+def scan():
+    if request.method == "POST":
+        national_id = request.form.get("national_id", "").strip()
+
+        with get_db() as conn:
+            user = conn.execute(
+                "SELECT id,name FROM users WHERE national_id=?",
+                (national_id,)
+            ).fetchone()
+
+            if not user:
+                flash("این کد ملی در سامانه ثبت نشده است.")
+            else:
+                last = conn.execute(
+                    "SELECT type FROM attendance WHERE user_id=? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (user["id"],)
+                ).fetchone()
+
+                # اگر آخرین وضعیت ورود بود، این بار خروج؛ در غیر این صورت ورود.
+                attendance_type = "OUT" if last and last["type"] == "IN" else "IN"
+                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                conn.execute(
+                    "INSERT INTO attendance(user_id,type,timestamp) VALUES(?,?,?)",
+                    (user["id"], attendance_type, now)
+                )
+
+                label = "ورود" if attendance_type == "IN" else "خروج"
+                flash(f"{user['name']} — ثبت {label} در {now}")
+
+        return redirect(url_for("scan"))
+
+    return page("""
+    <h2>حضور و غیاب</h2>
+    <p>دوربین را فعال کنید و QR ثبت‌شده را اسکن کنید.</p>
+    <div id="reader"></div>
+    <form id="scanForm" method="post">
+      <input id="national_id" name="national_id"
+             placeholder="یا کد ملی را دستی وارد کنید" inputmode="numeric">
+      <button type="submit">ثبت وضعیت</button>
+    </form>
+    <button class="blue" onclick="location.href='/'">بازگشت</button>
+    <script>
+    const form = document.getElementById("scanForm");
+    const input = document.getElementById("national_id");
+    let submitted = false;
+
+    function onScanSuccess(decodedText) {
+      if (submitted) return;
+      submitted = true;
+      input.value = decodedText.trim();
+      form.submit();
+    }
+
+    if (typeof Html5QrcodeScanner !== "undefined") {
+      const scanner = new Html5QrcodeScanner(
+        "reader", {fps: 10, qrbox: {width: 230, height: 230}}, false
+      );
+      scanner.render(onScanSuccess);
+    } else {
+      document.getElementById("reader").innerHTML =
+        "<p>کتابخانه اسکنر بارگذاری نشد؛ کد ملی را دستی وارد کنید.</p>";
+    }
+    </script>
+    """)
+
+
+@app.route("/admin_login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        if password == ADMIN_PASSWORD:
+            session["admin"] = True
+            return redirect(url_for("admin"))
+        flash("رمز عبور اشتباه است.")
+
+    return page("""
+    <h2>ورود مدیر</h2>
+    <form method="post">
+      <input type="password" name="password" placeholder="رمز عبور مدیر" required>
+      <button type="submit">ورود</button>
+    </form>
+    <button class="blue" onclick="location.href='/'">بازگشت</button>
+    """)
+
+
+@app.route("/admin")
+def admin():
+    if not session.get("admin"):
+        return redirect(url_for("admin_login"))
+
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT users.name, users.national_id, users.phone,
+                   attendance.type, attendance.timestamp
+            FROM attendance
+            JOIN users ON users.id = attendance.user_id
+            ORDER BY attendance.id DESC
+        """).fetchall()
+
+        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+    table_rows = ""
+    for row in rows:
+        status = "ورود" if row["type"] == "IN" else "خروج"
+        table_rows += (
+            "<tr><td>" + row["name"] + "</td>"
+            "<td>" + row["national_id"] + "</td>"
+            "<td>" + row["phone"] + "</td>"
+            "<td>" + status + "</td>"
+            "<td>" + row["timestamp"] + "</td></tr>"
+        )
+
+    return page("""
+    <h2>پنل مدیریت</h2>
+    <p>تعداد ثبت‌نام‌شده‌ها: """ + str(user_count) + """ نفر</p>
+    <div style="overflow-x:auto">
+    <table>
+      <tr><th>نام</th><th>کد ملی</th><th>تماس</th><th>وضعیت</th><th>زمان</th></tr>
+      """ + table_rows + """
+    </table></div>
+    <button class="red" onclick="location.href='/logout'">خروج مدیر</button>
+    <button class="blue" onclick="location.href='/'">صفحه اصلی</button>
+    """)
+
+
+@app.route("/logout")
+def logout():
+    session.pop("admin", None)
+    flash("از پنل مدیریت خارج شدید.")
+    return redirect(url_for("home"))
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8082, debug=False)
